@@ -3,6 +3,16 @@
 [![Donate](https://img.shields.io/badge/Donate-PayPal-green.svg)](https://www.paypal.com/cgi-bin/webscr?cmd=_donations&business=7TMEEVMB4S4G8&currency_code=USD&source=url)
 [![Donate](https://img.shields.io/badge/Donate-Buy%20Me%20A%20Coffee-green)](https://www.buymeacoffee.com/aymanbagabas)
 
+## Contents
+
+- [Platform profile](#platform-profile)
+- [Fan and temperature sensors](#fan-and-temperature-sensors)
+- [Installation](#installation)
+- [Keyboard](#keyboard)
+- [TODO](#todo)
+- [Contribution](#contribution)
+- [Credits](#credits)
+
 **NOTE: Version v2.0 is the one in mainline kernel >= 5.0, this repository is used for
 testing and development purposes. v3.3 has been merged in kernel 5.5**
 
@@ -18,6 +28,84 @@ device mapping to kernel. Supported features are:
 Battery protection can accessed from either `/sys/class/power_supply/BAT0/charge_control_{start,end}_threshold` or `/sys/devices/platform/huawei-wmi/charge_control_thresholds`
 
 Fn-lock can be accessed from `/sys/devices/platform/huawei-wmi/fn_lock_state`
+
+## Platform profile
+
+On laptops whose firmware implements the HWMI performance mode commands, the
+driver exposes the firmware performance mode through the Linux platform
+profile interface, so power-profiles-daemon and other consumers can select it.
+The driver probes GTUB at load and registers the interface only when the
+firmware answers with a known mode, so no per-model allowlist is needed. The
+available profiles depend on the board revision:
+
+| Models | Linux profiles | Firmware modes |
+| --- | --- | --- |
+| Models without HUNTER | `balanced`, `performance` | `0`, `1` |
+| Confirmed HUNTER revisions | `low-power`, `balanced`, `performance` | `0`, `1`, `3` |
+
+On models without HUNTER, the default Smart mode (`0`) is exposed as
+`balanced` and High performance (`1`) as `performance`. On the confirmed
+HUNTER revisions, Smart is exposed as `low-power`, High performance as
+`balanced`, and HUNTER (`3`) as `performance`. HUNTER mode is enabled only
+for HONOR DRA-XX board versions M1030/M1040 and DRB-P-PCB board versions
+M1020/M1100.
+
+On Linux 6.9 and newer, select the profile through the per-driver class
+device:
+
+```sh
+sh -c '
+  PROFILE_DIR=$(
+      for d in /sys/class/platform-profile/platform-profile-*; do
+          [ "$(cat "$d/name")" = "huawei-wmi" ] && {
+              echo "$d"
+              break
+          }
+      done
+  )
+
+  cat "$PROFILE_DIR/choices"
+  echo performance | sudo tee "$PROFILE_DIR/profile"
+'
+```
+
+On Linux 6.1 through 6.8, the driver uses the legacy system-wide interface:
+
+```sh
+cat /sys/firmware/acpi/platform_profile_choices
+echo performance | sudo tee /sys/firmware/acpi/platform_profile
+```
+
+Setting a profile always attempts the requested firmware mode and then reads
+back what the firmware actually applied. If the firmware rejects or silently
+ignores the request (for example on battery power or with a low-wattage
+adapter), the driver restores the mode that was active before the request and
+returns an error. The reported profile therefore reflects the mode the
+firmware actually kept.
+
+The firmware can also change the mode on its own, for example when it reverts
+HUNTER because the original power adapter is not connected. Mode change WMI
+events are consumed by the driver and re-read the current mode from the
+firmware; when it differs from the last reported mode, the platform profile
+interface is notified. This is purely event driven, with no polling and no
+guessing from AC adapter presence.
+
+## Fan and temperature sensors
+
+The driver registers a read-only hwmon device named `huawei_wmi`:
+
+* `fan1_input` and `fan2_input` report the current fan RPM from the firmware
+  `GFNS` command. On ZQC-P M1010/M1050 the driver falls back to the EC
+  tachometer words at `0x2c-0x2f` when the firmware command does not answer.
+  Values above 20000 RPM are rejected as torn reads.
+* `temp1_input` through `temp11_input` report the firmware `GTMP` zones in
+  millidegrees Celsius. The labels follow the firmware table: `cpu`, `TP01`,
+  `TSLO`, `TP06`, `TNTC`, `CNTC`, `DNTC`, `battery`, `TP0C`, `TP07`, `TP04`.
+
+The device is registered only when at least one sensor group answers. Fan
+target RPM and fan control are deliberately not exposed: the firmware fan
+table write command is not safe to drive from the OS and no reliable
+read-back of the selected table has been observed.
 
 This driver requires kernel >= 6.1. If you're still on a 5.x kernel,
 please use tag [v4.0](https://github.com/aymanbagabas/Huawei-WMI/tree/v4.0)
