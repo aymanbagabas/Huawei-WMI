@@ -16,6 +16,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/platform_device.h>
+#include <linux/platform_profile.h>
 #include <linux/power_supply.h>
 #include <linux/sysfs.h>
 #include <linux/wmi.h>
@@ -104,13 +105,18 @@ struct huawei_wmi {
 	bool temp_available;
 	bool smart_charge_available;
 	bool smart_charge_param_available;
+	bool kbd_available;
+	unsigned int fan_mask;
 
 	struct huawei_wmi_debug debug;
 	struct input_dev *idev[2];
 	struct led_classdev micmute_cdev;
 	struct led_classdev kbdlight_cdev;
+	struct led_classdev kbd_cdev;
+	u8 kbd_saved_mode;
 	struct device *dev;
 	struct device *hwmon;
+	struct device *pp_dev;
 
 	struct mutex wmi_lock;
 };
@@ -1291,6 +1297,212 @@ static void huawei_wmi_kbdlight_timeout_exit(struct device *dev)
 		device_remove_file(dev, &dev_attr_kbdlight_timeout);
 }
 
+static int huawei_wmi_kbd_mode_get(u8 *mode)
+{
+	u8 ret[HWMI_BUFF_SIZE] = { 0 };
+	int err;
+
+	err = huawei_wmi_cmd(KBDLIGHT_MODE_GET, ret, sizeof(ret));
+	if (err)
+		return err;
+
+	*mode = ret[1];
+	return 0;
+}
+
+static int huawei_wmi_kbd_mode_set(u8 mode)
+{
+	union hwmi_arg arg;
+
+	arg.cmd = KBDLIGHT_MODE_SET;
+	arg.args[2] = mode;
+	return huawei_wmi_cmd(arg.cmd, NULL, 0);
+}
+
+static int huawei_wmi_kbd_mode_to_brightness(u8 mode)
+{
+	switch (mode) {
+	case KBDLIGHT_MODE_OFF:
+		return 0;
+	case KBDLIGHT_MODE_LOW:
+	case KBDLIGHT_MODE_AUTO:
+		return 1;
+	case KBDLIGHT_MODE_HIGH:
+		return 2;
+	default:
+		return -EINVAL;
+	}
+}
+
+static enum led_brightness huawei_wmi_kbd_led_get(struct led_classdev *led_cdev)
+{
+	u8 mode;
+	int b;
+
+	if (huawei_wmi_kbd_mode_get(&mode))
+		return 0;
+
+	b = huawei_wmi_kbd_mode_to_brightness(mode);
+	return b < 0 ? 0 : b;
+}
+
+static int huawei_wmi_kbd_led_set(struct led_classdev *led_cdev,
+				  enum led_brightness brightness)
+{
+	static const u8 modes[] = {
+		KBDLIGHT_MODE_OFF, KBDLIGHT_MODE_LOW, KBDLIGHT_MODE_HIGH,
+	};
+
+	if (brightness >= ARRAY_SIZE(modes))
+		return -EINVAL;
+
+	return huawei_wmi_kbd_mode_set(modes[brightness]);
+}
+
+static ssize_t stop_timeout_show(struct device *dev,
+				 struct device_attribute *attr, char *buf)
+{
+	int seconds;
+	int err;
+
+	err = huawei_wmi_kbdlight_timeout_get(&seconds);
+	if (err)
+		return err;
+
+	return sysfs_emit(buf, "%ds\n", seconds);
+}
+
+static ssize_t stop_timeout_store(struct device *dev,
+				  struct device_attribute *attr,
+				  const char *buf, size_t count)
+{
+	u32 multiplier = 1;
+	u32 seconds = 0;
+	size_t len = count;
+	u32 max;
+	int err;
+	size_t i;
+
+	if (len && buf[len - 1] == '\n')
+		len--;
+
+	if (len) {
+		switch (buf[len - 1]) {
+		case 's':
+			len--;
+			break;
+		case 'm':
+			multiplier = 60;
+			len--;
+			break;
+		case 'h':
+			multiplier = 3600;
+			len--;
+			break;
+		case 'd':
+			multiplier = 86400;
+			len--;
+			break;
+		}
+	}
+
+	if (!len)
+		return -EINVAL;
+
+	max = U16_MAX / multiplier;
+	for (i = 0; i < len; i++) {
+		u32 digit;
+
+		if (buf[i] < '0' || buf[i] > '9')
+			return -EINVAL;
+
+		digit = buf[i] - '0';
+		if (seconds > max / 10 ||
+		    (seconds == max / 10 && digit > max % 10))
+			return -ERANGE;
+		seconds = seconds * 10 + digit;
+	}
+
+	err = huawei_wmi_kbdlight_timeout_set(seconds * multiplier);
+	if (err)
+		return err;
+
+	return count;
+}
+
+static DEVICE_ATTR_RW(stop_timeout);
+
+static umode_t huawei_wmi_kbd_attr_is_visible(struct kobject *kobj,
+					      struct attribute *attr, int n)
+{
+	if (!acpi_has_method(NULL, "\\GKBT") || !acpi_has_method(NULL, "\\SKBT"))
+		return 0;
+
+	return attr->mode;
+}
+
+static struct attribute *huawei_wmi_kbd_attrs[] = {
+	&dev_attr_stop_timeout.attr,
+	NULL
+};
+
+static const struct attribute_group huawei_wmi_kbd_group = {
+	.is_visible = huawei_wmi_kbd_attr_is_visible,
+	.attrs = huawei_wmi_kbd_attrs,
+};
+
+static const struct attribute_group *huawei_wmi_kbd_groups[] = {
+	&huawei_wmi_kbd_group,
+	NULL
+};
+
+static void huawei_wmi_kbd_led_setup(struct device *dev)
+{
+	struct huawei_wmi *huawei = dev_get_drvdata(dev);
+	u8 mode = 0;
+	int err;
+
+	huawei->kbd_available = false;
+
+	if (!acpi_has_method(NULL, "\\GKBM") || !acpi_has_method(NULL, "\\SKBM"))
+		return;
+
+	err = huawei_wmi_kbd_mode_get(&mode);
+	if (err || huawei_wmi_kbd_mode_to_brightness(mode) < 0)
+		return;
+
+	huawei->kbd_cdev.name = "platform::kbd_backlight";
+	huawei->kbd_cdev.max_brightness = 2;
+	huawei->kbd_cdev.brightness_set_blocking = huawei_wmi_kbd_led_set;
+	huawei->kbd_cdev.brightness_get = huawei_wmi_kbd_led_get;
+	huawei->kbd_cdev.flags = LED_BRIGHT_HW_CHANGED;
+	huawei->kbd_cdev.groups = huawei_wmi_kbd_groups;
+
+	if (!devm_led_classdev_register(dev, &huawei->kbd_cdev))
+		huawei->kbd_available = true;
+}
+
+static void huawei_wmi_kbd_led_notify(int code)
+{
+	static const u8 modes[] = {
+		KBDLIGHT_MODE_OFF, KBDLIGHT_MODE_LOW,
+		KBDLIGHT_MODE_HIGH, KBDLIGHT_MODE_AUTO,
+	};
+	int b;
+
+	if (!huawei_wmi || !huawei_wmi->kbd_available)
+		return;
+
+	b = huawei_wmi_kbd_mode_to_brightness(modes[code - KBDLIGHT_KEY_OFF]);
+	if (b < 0)
+		return;
+
+	mutex_lock(&huawei_wmi->kbd_cdev.led_access);
+	huawei_wmi->kbd_cdev.brightness = b;
+	led_classdev_notify_brightness_hw_changed(&huawei_wmi->kbd_cdev, b);
+	mutex_unlock(&huawei_wmi->kbd_cdev.led_access);
+}
+
 /* Power unlock */
 
 static int huawei_wmi_power_unlock_get(int *on)
@@ -1371,6 +1583,81 @@ static void huawei_wmi_power_unlock_exit(struct device *dev)
 		device_remove_file(dev, &dev_attr_power_unlock);
 }
 
+static int huawei_wmi_pp_probe(void *drvdata, unsigned long *choices)
+{
+	set_bit(PLATFORM_PROFILE_BALANCED, choices);
+	set_bit(PLATFORM_PROFILE_PERFORMANCE, choices);
+	return 0;
+}
+
+static int huawei_wmi_pp_get(struct device *dev,
+			     enum platform_profile_option *profile)
+{
+	int mode;
+	int err;
+
+	err = huawei_wmi_power_unlock_get(&mode);
+	if (err)
+		return err;
+
+	switch (mode) {
+	case 0:
+		*profile = PLATFORM_PROFILE_BALANCED;
+		break;
+	case 1:
+	case 3:
+		*profile = PLATFORM_PROFILE_PERFORMANCE;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	return 0;
+}
+
+static int huawei_wmi_pp_set(struct device *dev,
+			     enum platform_profile_option profile)
+{
+	switch (profile) {
+	case PLATFORM_PROFILE_BALANCED:
+		return huawei_wmi_power_unlock_set(0);
+	case PLATFORM_PROFILE_PERFORMANCE:
+		return huawei_wmi_power_unlock_set(1);
+	default:
+		return -EOPNOTSUPP;
+	}
+}
+
+static const struct platform_profile_ops huawei_wmi_pp_ops = {
+	.probe = huawei_wmi_pp_probe,
+	.profile_get = huawei_wmi_pp_get,
+	.profile_set = huawei_wmi_pp_set,
+};
+
+static void huawei_wmi_pp_setup(struct device *dev)
+{
+	enum platform_profile_option profile;
+	struct device *pp;
+	int err;
+
+	huawei_wmi->pp_dev = NULL;
+
+	if (!acpi_has_method(NULL, "\\STUB"))
+		return;
+
+	err = huawei_wmi_pp_get(dev, &profile);
+	if (err)
+		return;
+
+	pp = devm_platform_profile_register(dev, "huawei-wmi", huawei_wmi,
+					    &huawei_wmi_pp_ops);
+	if (IS_ERR(pp))
+		dev_warn(dev, "Failed to register platform_profile: %ld\n",
+			 PTR_ERR(pp));
+	else
+		huawei_wmi->pp_dev = pp;
+}
+
 /* Hwmon subdriver */
 
 /* Fan speed */
@@ -1379,6 +1666,7 @@ static int huawei_wmi_fan_speed_get(u8 num, int *rpm)
 {
 	u8 ret[HWMI_BUFF_SIZE] = { 0 };
 	int err;
+	int value;
 
 	union hwmi_arg arg;
 	arg.cmd = FAN_SPEED_GET;
@@ -1388,8 +1676,20 @@ static int huawei_wmi_fan_speed_get(u8 num, int *rpm)
 	if (err)
 		return err;
 
+	value = ret[1] | (ret[2] << 8);
+	if (value > 8000) {
+		fsleep(5000);
+		err = huawei_wmi_cmd(arg.cmd, ret, HWMI_BUFF_SIZE);
+		if (err)
+			return err;
+
+		value = ret[1] | (ret[2] << 8);
+		if (value > 8000)
+			return -EAGAIN;
+	}
+
 	if (rpm)
-		*rpm = ret[1] | (ret[2] << 8);
+		*rpm = value;
 
 	return 0;
 }
@@ -1423,28 +1723,54 @@ static ssize_t fan2_input_show(struct device *dev,
 static DEVICE_ATTR_RO(fan1_input);
 static DEVICE_ATTR_RO(fan2_input);
 
+static const struct dmi_system_id huawei_wmi_fan_speed_dmi_table[] = {
+	{
+		.ident = "HONOR MagicBook Pro 16 (DRA-XX)",
+		.matches = {
+			DMI_MATCH(DMI_SYS_VENDOR, "HONOR"),
+			DMI_MATCH(DMI_PRODUCT_NAME, "DRA-XX"),
+		},
+	},
+	{  }
+};
+
 static void huawei_wmi_fan_speed_setup(struct device *dev)
 {
 	struct huawei_wmi *huawei = dev_get_drvdata(dev);
-	huawei->fan_speed_available = true;
-	if (huawei_wmi_fan_speed_get(0, NULL))
-	{
-		huawei->fan_speed_available = false;
+	int channel;
+	int rpm;
+
+	huawei->fan_mask = 0;
+	huawei->fan_speed_available = false;
+
+	if (dmi_match(DMI_SYS_VENDOR, "HONOR") &&
+	    !dmi_check_system(huawei_wmi_fan_speed_dmi_table))
 		return;
+
+	for (channel = 0; channel < 2; channel++) {
+		if (!huawei_wmi_fan_speed_get(channel, &rpm))
+			huawei->fan_mask |= BIT(channel);
 	}
 
-	device_create_file(huawei->hwmon, &dev_attr_fan1_input);
-	device_create_file(huawei->hwmon, &dev_attr_fan2_input);
+	if (!huawei->fan_mask)
+		return;
+
+	huawei->fan_speed_available = true;
+	if (huawei->fan_mask & BIT(0))
+		device_create_file(huawei->hwmon, &dev_attr_fan1_input);
+	if (huawei->fan_mask & BIT(1))
+		device_create_file(huawei->hwmon, &dev_attr_fan2_input);
 }
 
 static void huawei_wmi_fan_speed_exit(struct device *dev)
 {
 	struct huawei_wmi *huawei = dev_get_drvdata(dev);
 
-	if (huawei->fan_speed_available)
-	{
-		device_remove_file(huawei->hwmon, &dev_attr_fan1_input);
-		device_remove_file(huawei->hwmon, &dev_attr_fan2_input);
+	if (huawei->fan_speed_available) {
+		if (huawei->fan_mask & BIT(0))
+			device_remove_file(huawei->hwmon, &dev_attr_fan1_input);
+		if (huawei->fan_mask & BIT(1))
+			device_remove_file(huawei->hwmon, &dev_attr_fan2_input);
 	}
 }
 
@@ -1687,6 +2013,11 @@ static void huawei_wmi_process_key(struct input_dev *idev, int code)
 		kfree(response.pointer);
 	}
 
+	if (code >= KBDLIGHT_KEY_OFF && code <= KBDLIGHT_KEY_AUTO)
+		huawei_wmi_kbd_led_notify(code);
+	if ((code == 0x2a0 || code == 0x2a1) && huawei->pp_dev)
+		platform_profile_notify(huawei->pp_dev);
+
 	key = sparse_keymap_entry_from_scancode(idev, code);
 	if (!key) {
 		dev_info(&idev->dev, "Unknown key pressed, code: 0x%04x\n", code);
@@ -1769,6 +2100,26 @@ static const struct wmi_device_id huawei_wmi_events_id_table[] = {
 	{  }
 };
 
+static void huawei_wmi_features_exit(struct device *dev)
+{
+	struct huawei_wmi *huawei = dev_get_drvdata(dev);
+
+	huawei_wmi_debugfs_exit(dev);
+	huawei_wmi_battery_exit(dev);
+	huawei_wmi_fn_lock_exit(dev);
+	huawei_wmi_kbdlight_exit(dev);
+	huawei_wmi_kbdlight_timeout_exit(dev);
+	huawei_wmi_power_unlock_exit(dev);
+	huawei_wmi_smart_charge_exit(dev);
+	huawei_wmi_smart_charge_param_exit(dev);
+	if (huawei->hwmon) {
+		huawei_wmi_temp_exit(dev);
+		huawei_wmi_fan_speed_exit(dev);
+		hwmon_device_unregister(huawei->hwmon);
+		huawei->hwmon = NULL;
+	}
+}
+
 static int huawei_wmi_probe(struct platform_device *pdev)
 {
 	const struct wmi_device_id *guid = huawei_wmi_events_id_table;
@@ -1778,12 +2129,36 @@ static int huawei_wmi_probe(struct platform_device *pdev)
 	platform_set_drvdata(pdev, huawei_wmi);
 	huawei_wmi->dev = &pdev->dev;
 
+	if (wmi_has_guid(HWMI_METHOD_GUID)) {
+		mutex_init(&huawei_wmi->wmi_lock);
+
+		huawei_wmi->hwmon = hwmon_device_register_with_groups(&pdev->dev, "huawei_wmi", NULL, NULL);
+		if (IS_ERR(huawei_wmi->hwmon)) {
+			huawei_wmi->hwmon = NULL;
+		} else {
+			huawei_wmi_fan_speed_setup(&pdev->dev);
+			huawei_wmi_temp_setup(&pdev->dev);
+		}
+		huawei_wmi_smart_charge_setup(&pdev->dev);
+		huawei_wmi_smart_charge_param_setup(&pdev->dev);
+		huawei_wmi_power_unlock_setup(&pdev->dev);
+		huawei_wmi_pp_setup(&pdev->dev);
+		huawei_wmi_kbdlight_timeout_setup(&pdev->dev);
+		huawei_wmi_kbdlight_setup(&pdev->dev);
+		huawei_wmi_leds_setup(&pdev->dev);
+		huawei_wmi_kbd_led_setup(&pdev->dev);
+		huawei_wmi_fn_lock_setup(&pdev->dev);
+		huawei_wmi_battery_setup(&pdev->dev);
+		huawei_wmi_debugfs_setup(&pdev->dev);
+	}
+
 	while (*guid->guid_string) {
 		if (wmi_has_guid(guid->guid_string)) {
 			err = huawei_wmi_input_setup(&pdev->dev, guid->guid_string, &idev);
 			if (err) {
-				dev_err(&pdev->dev, "Failed to setup input on %s\n", guid->guid_string);
-				return err;
+				dev_err(&pdev->dev,
+					"Failed to setup input on %s\n", guid->guid_string);
+				goto err_input;
 			}
 		}
 
@@ -1791,31 +2166,22 @@ static int huawei_wmi_probe(struct platform_device *pdev)
 		guid++;
 	}
 
-	if (wmi_has_guid(HWMI_METHOD_GUID)) {
-		mutex_init(&huawei_wmi->wmi_lock);
+	return 0;
 
-		huawei_wmi->hwmon = hwmon_device_register_with_groups(&pdev->dev, "huawei_wmi", NULL, NULL);
-		if (IS_ERR(huawei_wmi->hwmon))
-		{
-			huawei_wmi->hwmon = NULL;
-		}
-		else
-		{
-			huawei_wmi_fan_speed_setup(&pdev->dev);
-			huawei_wmi_temp_setup(&pdev->dev);
-		}
-		huawei_wmi_smart_charge_setup(&pdev->dev);
-		huawei_wmi_smart_charge_param_setup(&pdev->dev);
-		huawei_wmi_power_unlock_setup(&pdev->dev);
-		huawei_wmi_kbdlight_timeout_setup(&pdev->dev);
-		huawei_wmi_kbdlight_setup(&pdev->dev);
-		huawei_wmi_leds_setup(&pdev->dev);
-		huawei_wmi_fn_lock_setup(&pdev->dev);
-		huawei_wmi_battery_setup(&pdev->dev);
-		huawei_wmi_debugfs_setup(&pdev->dev);
+err_input:
+	while (guid > huawei_wmi_events_id_table) {
+		guid--;
+		if (wmi_has_guid(guid->guid_string))
+			huawei_wmi_input_exit(&pdev->dev, guid->guid_string);
 	}
 
-	return 0;
+	huawei_wmi->kbd_available = false;
+	huawei_wmi->pp_dev = NULL;
+
+	if (wmi_has_guid(HWMI_METHOD_GUID))
+		huawei_wmi_features_exit(&pdev->dev);
+
+	return err;
 }
 
 static void huawei_wmi_remove(struct platform_device *pdev)
@@ -1829,28 +2195,45 @@ static void huawei_wmi_remove(struct platform_device *pdev)
 		guid++;
 	}
 
-	if (wmi_has_guid(HWMI_METHOD_GUID)) {
-		huawei_wmi_debugfs_exit(&pdev->dev);
-		huawei_wmi_battery_exit(&pdev->dev);
-		huawei_wmi_fn_lock_exit(&pdev->dev);
-		huawei_wmi_kbdlight_exit(&pdev->dev);
-		huawei_wmi_kbdlight_timeout_exit(&pdev->dev);
-		huawei_wmi_power_unlock_exit(&pdev->dev);
-		huawei_wmi_smart_charge_exit(&pdev->dev);
-		huawei_wmi_smart_charge_param_exit(&pdev->dev);
-		if (huawei_wmi->hwmon)
-		{
-			huawei_wmi_temp_exit(&pdev->dev);
-			huawei_wmi_fan_speed_exit(&pdev->dev);
-			hwmon_device_unregister(huawei_wmi->hwmon);
-		}
+	huawei_wmi->kbd_available = false;
+	huawei_wmi->pp_dev = NULL;
 
-	}
+	if (wmi_has_guid(HWMI_METHOD_GUID))
+		huawei_wmi_features_exit(&pdev->dev);
 }
+
+static int huawei_wmi_suspend(struct device *dev)
+{
+	struct huawei_wmi *huawei = dev_get_drvdata(dev);
+	int err;
+
+	if (!huawei->kbd_available)
+		return 0;
+
+	err = huawei_wmi_kbd_mode_get(&huawei->kbd_saved_mode);
+	if (err)
+		return err;
+
+	return huawei_wmi_kbd_mode_set(KBDLIGHT_MODE_OFF);
+}
+
+static int huawei_wmi_resume(struct device *dev)
+{
+	struct huawei_wmi *huawei = dev_get_drvdata(dev);
+
+	if (!huawei->kbd_available)
+		return 0;
+
+	return huawei_wmi_kbd_mode_set(huawei->kbd_saved_mode);
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(huawei_wmi_pm_ops,
+				huawei_wmi_suspend, huawei_wmi_resume);
 
 static struct platform_driver huawei_wmi_driver = {
 	.driver = {
 		.name = "huawei-wmi",
+		.pm = &huawei_wmi_pm_ops,
 	},
 	.probe = huawei_wmi_probe,
 	.remove = huawei_wmi_remove,
