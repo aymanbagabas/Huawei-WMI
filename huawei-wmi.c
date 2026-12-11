@@ -1768,6 +1768,7 @@ static void huawei_wmi_fan_speed_setup(struct device *dev)
 	struct huawei_wmi *huawei = dev_get_drvdata(dev);
 	int channel;
 	int rpm;
+	int err;
 
 	huawei->fan_mask = 0;
 	huawei->fan_speed_available = false;
@@ -1776,7 +1777,8 @@ static void huawei_wmi_fan_speed_setup(struct device *dev)
 		return;
 
 	for (channel = 0; channel < 2; channel++) {
-		if (!huawei_wmi_fan_speed_get(channel, &rpm))
+		err = huawei_wmi_fan_speed_get(channel, &rpm);
+		if (!err || err == -EAGAIN)
 			huawei->fan_mask |= BIT(channel);
 	}
 
@@ -2253,21 +2255,30 @@ static int huawei_wmi_suspend(struct device *dev)
 	if (!huawei->kbd_available)
 		return 0;
 
-	err = huawei_wmi_kbd_mode_get(&huawei->kbd_saved_mode);
-	if (err)
-		return err;
+	huawei->kbd_cdev.flags |= LED_SUSPENDED;
+	flush_work(&huawei->kbd_cdev.set_brightness_work);
 
-	return huawei_wmi_kbd_mode_set(KBDLIGHT_MODE_OFF);
+	err = huawei_wmi_kbd_mode_get(&huawei->kbd_saved_mode);
+	if (!err)
+		err = huawei_wmi_kbd_mode_set(KBDLIGHT_MODE_OFF);
+	if (err)
+		huawei->kbd_cdev.flags &= ~LED_SUSPENDED;
+
+	return err;
 }
 
 static int huawei_wmi_resume(struct device *dev)
 {
 	struct huawei_wmi *huawei = dev_get_drvdata(dev);
+	int err;
 
 	if (!huawei->kbd_available)
 		return 0;
 
-	return huawei_wmi_kbd_mode_set(huawei->kbd_saved_mode);
+	err = huawei_wmi_kbd_mode_set(huawei->kbd_saved_mode);
+	huawei->kbd_cdev.flags &= ~LED_SUSPENDED;
+
+	return err;
 }
 
 static DEFINE_SIMPLE_DEV_PM_OPS(huawei_wmi_pm_ops,
