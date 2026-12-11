@@ -106,6 +106,7 @@ struct huawei_wmi {
 	bool smart_charge_available;
 	bool smart_charge_param_available;
 	bool kbd_available;
+	bool dra_xx;
 	unsigned int fan_mask;
 
 	struct huawei_wmi_debug debug;
@@ -1198,6 +1199,10 @@ static void huawei_wmi_kbdlight_setup(struct device *dev)
 {
 	struct huawei_wmi *huawei = dev_get_drvdata(dev);
 
+	huawei->kbdlight_available = false;
+	if (huawei->dra_xx)
+		return;
+
 	huawei->kbdlight_available = true;
 	if (!(acpi_has_method(NULL, "\\SKBL") || (quirks && quirks->kbdlight_auto))
 	    && huawei_wmi_kbdlight_get(NULL)) {
@@ -1280,6 +1285,11 @@ static DEVICE_ATTR_RW(kbdlight_timeout);
 static void huawei_wmi_kbdlight_timeout_setup(struct device *dev)
 {
 	struct huawei_wmi *huawei = dev_get_drvdata(dev);
+
+	huawei->kbdlight_timeout_available = false;
+	if (huawei->dra_xx)
+		return;
+
 	huawei->kbdlight_timeout_available = true;
 	if (huawei_wmi_kbdlight_timeout_get(NULL)) {
 		huawei->kbdlight_timeout_available = false;
@@ -1464,6 +1474,9 @@ static void huawei_wmi_kbd_led_setup(struct device *dev)
 
 	huawei->kbd_available = false;
 
+	if (!huawei->dra_xx)
+		return;
+
 	if (!acpi_has_method(NULL, "\\GKBM") || !acpi_has_method(NULL, "\\SKBM"))
 		return;
 
@@ -1566,6 +1579,11 @@ static DEVICE_ATTR_RW(power_unlock);
 static void huawei_wmi_power_unlock_setup(struct device *dev)
 {
 	struct huawei_wmi *huawei = dev_get_drvdata(dev);
+
+	huawei->power_unlock_available = false;
+	if (huawei->dra_xx)
+		return;
+
 	huawei->power_unlock_available = true;
 	if (huawei_wmi_power_unlock_get(NULL)) {
 		huawei->power_unlock_available = false;
@@ -1641,6 +1659,9 @@ static void huawei_wmi_pp_setup(struct device *dev)
 	int err;
 
 	huawei_wmi->pp_dev = NULL;
+
+	if (!huawei_wmi->dra_xx)
+		return;
 
 	if (!acpi_has_method(NULL, "\\STUB"))
 		return;
@@ -1723,17 +1744,6 @@ static ssize_t fan2_input_show(struct device *dev,
 static DEVICE_ATTR_RO(fan1_input);
 static DEVICE_ATTR_RO(fan2_input);
 
-static const struct dmi_system_id huawei_wmi_fan_speed_dmi_table[] = {
-	{
-		.ident = "HONOR MagicBook Pro 16 (DRA-XX)",
-		.matches = {
-			DMI_MATCH(DMI_SYS_VENDOR, "HONOR"),
-			DMI_MATCH(DMI_PRODUCT_NAME, "DRA-XX"),
-		},
-	},
-	{  }
-};
-
 static void huawei_wmi_fan_speed_setup(struct device *dev)
 {
 	struct huawei_wmi *huawei = dev_get_drvdata(dev);
@@ -1743,8 +1753,7 @@ static void huawei_wmi_fan_speed_setup(struct device *dev)
 	huawei->fan_mask = 0;
 	huawei->fan_speed_available = false;
 
-	if (dmi_match(DMI_SYS_VENDOR, "HONOR") &&
-	    !dmi_check_system(huawei_wmi_fan_speed_dmi_table))
+	if (dmi_match(DMI_SYS_VENDOR, "HONOR") && !huawei->dra_xx)
 		return;
 
 	for (channel = 0; channel < 2; channel++) {
@@ -2013,10 +2022,17 @@ static void huawei_wmi_process_key(struct input_dev *idev, int code)
 		kfree(response.pointer);
 	}
 
-	if (code >= KBDLIGHT_KEY_OFF && code <= KBDLIGHT_KEY_AUTO)
+	if (code >= KBDLIGHT_KEY_OFF && code <= KBDLIGHT_KEY_AUTO) {
 		huawei_wmi_kbd_led_notify(code);
-	if ((code == 0x2a0 || code == 0x2a1) && huawei->pp_dev)
-		platform_profile_notify(huawei->pp_dev);
+		if (huawei->dra_xx)
+			return;
+	}
+	if (code == 0x2a0 || code == 0x2a1) {
+		if (huawei->pp_dev)
+			platform_profile_notify(huawei->pp_dev);
+		if (huawei->dra_xx)
+			return;
+	}
 
 	key = sparse_keymap_entry_from_scancode(idev, code);
 	if (!key) {
@@ -2247,6 +2263,9 @@ static __init int huawei_wmi_init(void)
 	huawei_wmi = kzalloc_obj(struct huawei_wmi);
 	if (!huawei_wmi)
 		return -ENOMEM;
+
+	huawei_wmi->dra_xx = dmi_match(DMI_SYS_VENDOR, "HONOR") &&
+		dmi_match(DMI_PRODUCT_NAME, "DRA-XX");
 
 	quirks = &quirk_unknown;
 	dmi_check_system(huawei_quirks);
