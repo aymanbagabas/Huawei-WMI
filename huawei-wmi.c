@@ -21,6 +21,16 @@
 #include <linux/wmi.h>
 #include <linux/hwmon.h>
 #include <linux/version.h>
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 14, 0) && \
+	IS_REACHABLE(CONFIG_ACPI_PLATFORM_PROFILE)
+#define HWMI_HAS_PLATFORM_PROFILE 1
+#endif
+
+#ifdef HWMI_HAS_PLATFORM_PROFILE
+#include <linux/platform_profile.h>
+#endif
+
 #include <acpi/battery.h>
 
 #define HWMI_BUFF_SIZE 0x100
@@ -114,6 +124,9 @@ struct huawei_wmi {
 	struct led_classdev kbd_cdev;
 	struct device *dev;
 	struct device *hwmon;
+#ifdef HWMI_HAS_PLATFORM_PROFILE
+	struct device *pp_dev;
+#endif
 
 	struct mutex wmi_lock;
 };
@@ -1576,6 +1589,13 @@ static DEVICE_ATTR_RW(power_unlock);
 static void huawei_wmi_power_unlock_setup(struct device *dev)
 {
 	struct huawei_wmi *huawei = dev_get_drvdata(dev);
+
+	huawei->power_unlock_available = false;
+#ifdef HWMI_HAS_PLATFORM_PROFILE
+	if (huawei->dra_xx)
+		return;
+#endif
+
 	huawei->power_unlock_available = true;
 	if (huawei_wmi_power_unlock_get(NULL)) {
 		huawei->power_unlock_available = false;
@@ -1592,6 +1612,86 @@ static void huawei_wmi_power_unlock_exit(struct device *dev)
 	if (huawei->power_unlock_available)
 		device_remove_file(dev, &dev_attr_power_unlock);
 }
+
+#ifdef HWMI_HAS_PLATFORM_PROFILE
+static int huawei_wmi_pp_probe(void *drvdata, unsigned long *choices)
+{
+	set_bit(PLATFORM_PROFILE_BALANCED, choices);
+	set_bit(PLATFORM_PROFILE_PERFORMANCE, choices);
+	return 0;
+}
+
+static int huawei_wmi_pp_get(struct device *dev,
+			     enum platform_profile_option *profile)
+{
+	int mode;
+	int err;
+
+	err = huawei_wmi_power_unlock_get(&mode);
+	if (err)
+		return err;
+
+	switch (mode) {
+	case 0:
+		*profile = PLATFORM_PROFILE_BALANCED;
+		break;
+	case 1:
+	case 3:
+		*profile = PLATFORM_PROFILE_PERFORMANCE;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	return 0;
+}
+
+static int huawei_wmi_pp_set(struct device *dev,
+			     enum platform_profile_option profile)
+{
+	switch (profile) {
+	case PLATFORM_PROFILE_BALANCED:
+		return huawei_wmi_power_unlock_set(0);
+	case PLATFORM_PROFILE_PERFORMANCE:
+		return huawei_wmi_power_unlock_set(1);
+	default:
+		return -EOPNOTSUPP;
+	}
+}
+
+static const struct platform_profile_ops huawei_wmi_pp_ops = {
+	.probe = huawei_wmi_pp_probe,
+	.profile_get = huawei_wmi_pp_get,
+	.profile_set = huawei_wmi_pp_set,
+};
+
+static void huawei_wmi_pp_setup(struct device *dev)
+{
+	enum platform_profile_option profile;
+	struct device *pp;
+	int err;
+
+	huawei_wmi->pp_dev = NULL;
+
+	if (!huawei_wmi->dra_xx)
+		return;
+
+	if (!acpi_has_method(NULL, "\\STUB"))
+		return;
+
+	err = huawei_wmi_pp_get(dev, &profile);
+	if (err)
+		return;
+
+	pp = devm_platform_profile_register(dev, "huawei-wmi", huawei_wmi,
+					    &huawei_wmi_pp_ops);
+	if (IS_ERR(pp))
+		dev_warn(dev, "Failed to register platform_profile: %ld\n",
+			 PTR_ERR(pp));
+	else
+		huawei_wmi->pp_dev = pp;
+}
+#endif
 
 /* Hwmon subdriver */
 
@@ -1914,6 +2014,14 @@ static void huawei_wmi_process_key(struct input_dev *idev, int code)
 		if (huawei->dra_xx)
 			return;
 	}
+#ifdef HWMI_HAS_PLATFORM_PROFILE
+	if (code == 0x2a0 || code == 0x2a1) {
+		if (huawei->pp_dev)
+			platform_profile_notify(huawei->pp_dev);
+		if (huawei->dra_xx)
+			return;
+	}
+#endif
 
 	key = sparse_keymap_entry_from_scancode(idev, code);
 	if (!key) {
@@ -2039,6 +2147,9 @@ static int huawei_wmi_probe(struct platform_device *pdev)
 		huawei_wmi_smart_charge_setup(&pdev->dev);
 		huawei_wmi_smart_charge_param_setup(&pdev->dev);
 		huawei_wmi_power_unlock_setup(&pdev->dev);
+#ifdef HWMI_HAS_PLATFORM_PROFILE
+		huawei_wmi_pp_setup(&pdev->dev);
+#endif
 		huawei_wmi_kbdlight_timeout_setup(&pdev->dev);
 		huawei_wmi_kbdlight_setup(&pdev->dev);
 		huawei_wmi_leds_setup(&pdev->dev);
@@ -2072,6 +2183,9 @@ err_input:
 	}
 
 	huawei_wmi->kbd_available = false;
+#ifdef HWMI_HAS_PLATFORM_PROFILE
+	huawei_wmi->pp_dev = NULL;
+#endif
 
 	if (wmi_has_guid(HWMI_METHOD_GUID))
 		huawei_wmi_features_exit(&pdev->dev);
@@ -2091,6 +2205,9 @@ static void huawei_wmi_remove(struct platform_device *pdev)
 	}
 
 	huawei_wmi->kbd_available = false;
+#ifdef HWMI_HAS_PLATFORM_PROFILE
+	huawei_wmi->pp_dev = NULL;
+#endif
 
 	if (wmi_has_guid(HWMI_METHOD_GUID))
 		huawei_wmi_features_exit(&pdev->dev);
