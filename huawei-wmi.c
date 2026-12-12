@@ -116,6 +116,7 @@ struct huawei_wmi {
 	bool smart_charge_param_available;
 	bool kbd_available;
 	bool dra_xx;
+	unsigned int fan_mask;
 
 	struct huawei_wmi_debug debug;
 	struct input_dev *idev[2];
@@ -1701,6 +1702,7 @@ static int huawei_wmi_fan_speed_get(u8 num, int *rpm)
 {
 	u8 ret[HWMI_BUFF_SIZE] = { 0 };
 	int err;
+	int value;
 
 	union hwmi_arg arg;
 	arg.cmd = FAN_SPEED_GET;
@@ -1710,8 +1712,20 @@ static int huawei_wmi_fan_speed_get(u8 num, int *rpm)
 	if (err)
 		return err;
 
+	value = ret[1] | (ret[2] << 8);
+	if (value > 8000) {
+		fsleep(5000);
+		err = huawei_wmi_cmd(arg.cmd, ret, HWMI_BUFF_SIZE);
+		if (err)
+			return err;
+
+		value = ret[1] | (ret[2] << 8);
+		if (value > 8000)
+			return -EAGAIN;
+	}
+
 	if (rpm)
-		*rpm = ret[1] | (ret[2] << 8);
+		*rpm = value;
 
 	return 0;
 }
@@ -1748,25 +1762,41 @@ static DEVICE_ATTR_RO(fan2_input);
 static void huawei_wmi_fan_speed_setup(struct device *dev)
 {
 	struct huawei_wmi *huawei = dev_get_drvdata(dev);
-	huawei->fan_speed_available = true;
-	if (huawei_wmi_fan_speed_get(0, NULL))
-	{
-		huawei->fan_speed_available = false;
+	int channel;
+	int rpm;
+	int err;
+
+	huawei->fan_mask = 0;
+	huawei->fan_speed_available = false;
+
+	if (dmi_match(DMI_SYS_VENDOR, "HONOR") && !huawei->dra_xx)
 		return;
+
+	for (channel = 0; channel < 2; channel++) {
+		err = huawei_wmi_fan_speed_get(channel, &rpm);
+		if (!err || err == -EAGAIN)
+			huawei->fan_mask |= BIT(channel);
 	}
 
-	device_create_file(huawei->hwmon, &dev_attr_fan1_input);
-	device_create_file(huawei->hwmon, &dev_attr_fan2_input);
+	if (!huawei->fan_mask)
+		return;
+
+	huawei->fan_speed_available = true;
+	if (huawei->fan_mask & BIT(0))
+		device_create_file(huawei->hwmon, &dev_attr_fan1_input);
+	if (huawei->fan_mask & BIT(1))
+		device_create_file(huawei->hwmon, &dev_attr_fan2_input);
 }
 
 static void huawei_wmi_fan_speed_exit(struct device *dev)
 {
 	struct huawei_wmi *huawei = dev_get_drvdata(dev);
 
-	if (huawei->fan_speed_available)
-	{
-		device_remove_file(huawei->hwmon, &dev_attr_fan1_input);
-		device_remove_file(huawei->hwmon, &dev_attr_fan2_input);
+	if (huawei->fan_speed_available) {
+		if (huawei->fan_mask & BIT(0))
+			device_remove_file(huawei->hwmon, &dev_attr_fan1_input);
+		if (huawei->fan_mask & BIT(1))
+			device_remove_file(huawei->hwmon, &dev_attr_fan2_input);
 	}
 }
 
