@@ -115,7 +115,6 @@ struct huawei_wmi {
 	bool smart_charge_available;
 	bool smart_charge_param_available;
 	bool kbd_available;
-	bool kbd_suspended;
 	bool dra_xx;
 	unsigned int fan_mask;
 
@@ -124,7 +123,6 @@ struct huawei_wmi {
 	struct led_classdev micmute_cdev;
 	struct led_classdev kbdlight_cdev;
 	struct led_classdev kbd_cdev;
-	u8 kbd_saved_mode;
 	struct device *dev;
 	struct device *hwmon;
 #ifdef HWMI_HAS_PLATFORM_PROFILE
@@ -132,8 +130,6 @@ struct huawei_wmi {
 #endif
 
 	struct mutex wmi_lock;
-	/* Serializes keyboard backlight changes with suspend/resume. */
-	struct mutex kbd_lock;
 };
 
 static struct huawei_wmi *huawei_wmi;
@@ -1380,19 +1376,11 @@ static int huawei_wmi_kbd_led_set(struct led_classdev *led_cdev,
 	static const u8 modes[] = {
 		KBDLIGHT_MODE_OFF, KBDLIGHT_MODE_LOW, KBDLIGHT_MODE_HIGH,
 	};
-	int err;
 
 	if (brightness >= ARRAY_SIZE(modes))
 		return -EINVAL;
 
-	mutex_lock(&huawei_wmi->kbd_lock);
-	if (huawei_wmi->kbd_suspended)
-		err = 0;
-	else
-		err = huawei_wmi_kbd_mode_set(modes[brightness]);
-	mutex_unlock(&huawei_wmi->kbd_lock);
-
-	return err;
+	return huawei_wmi_kbd_mode_set(modes[brightness]);
 }
 
 static ssize_t stop_timeout_show(struct device *dev,
@@ -1536,10 +1524,7 @@ static void huawei_wmi_kbd_led_notify(int code)
 	if (b < 0)
 		return;
 
-	mutex_lock(&huawei_wmi->kbd_cdev.led_access);
-	huawei_wmi->kbd_cdev.brightness = b;
 	led_classdev_notify_brightness_hw_changed(&huawei_wmi->kbd_cdev, b);
-	mutex_unlock(&huawei_wmi->kbd_cdev.led_access);
 }
 
 /* Power unlock */
@@ -2181,7 +2166,6 @@ static int huawei_wmi_probe(struct platform_device *pdev)
 
 	if (wmi_has_guid(HWMI_METHOD_GUID)) {
 		mutex_init(&huawei_wmi->wmi_lock);
-		mutex_init(&huawei_wmi->kbd_lock);
 
 		huawei_wmi->hwmon = hwmon_device_register_with_groups(&pdev->dev, "huawei_wmi", NULL, NULL);
 		if (IS_ERR(huawei_wmi->hwmon)) {
@@ -2259,52 +2243,9 @@ static void huawei_wmi_remove(struct platform_device *pdev)
 		huawei_wmi_features_exit(&pdev->dev);
 }
 
-static int huawei_wmi_suspend(struct device *dev)
-{
-	struct huawei_wmi *huawei = dev_get_drvdata(dev);
-	int err;
-
-	if (!huawei->kbd_available)
-		return 0;
-
-	mutex_lock(&huawei->kbd_lock);
-	err = huawei_wmi_kbd_mode_get(&huawei->kbd_saved_mode);
-	if (!err) {
-		huawei->kbd_suspended = true;
-		err = huawei_wmi_kbd_mode_set(KBDLIGHT_MODE_OFF);
-		if (err)
-			huawei->kbd_suspended = false;
-	}
-	mutex_unlock(&huawei->kbd_lock);
-
-	flush_work(&huawei->kbd_cdev.set_brightness_work);
-	return err;
-}
-
-static int huawei_wmi_resume(struct device *dev)
-{
-	struct huawei_wmi *huawei = dev_get_drvdata(dev);
-	int err;
-
-	if (!huawei->kbd_available)
-		return 0;
-
-	mutex_lock(&huawei->kbd_lock);
-	err = huawei_wmi_kbd_mode_set(huawei->kbd_saved_mode);
-	huawei->kbd_suspended = false;
-	mutex_unlock(&huawei->kbd_lock);
-
-	flush_work(&huawei->kbd_cdev.set_brightness_work);
-	return err;
-}
-
-static DEFINE_SIMPLE_DEV_PM_OPS(huawei_wmi_pm_ops,
-				huawei_wmi_suspend, huawei_wmi_resume);
-
 static struct platform_driver huawei_wmi_driver = {
 	.driver = {
 		.name = "huawei-wmi",
-		.pm = pm_sleep_ptr(&huawei_wmi_pm_ops),
 	},
 	.probe = huawei_wmi_probe,
 	.remove = huawei_wmi_remove,
