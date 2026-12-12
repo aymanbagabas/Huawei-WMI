@@ -115,6 +115,7 @@ struct huawei_wmi {
 	bool smart_charge_available;
 	bool smart_charge_param_available;
 	bool kbd_available;
+	bool kbd_suspended;
 	bool dra_xx;
 	unsigned int fan_mask;
 
@@ -131,6 +132,8 @@ struct huawei_wmi {
 #endif
 
 	struct mutex wmi_lock;
+	/* Serializes keyboard backlight changes with suspend/resume. */
+	struct mutex kbd_lock;
 };
 
 static struct huawei_wmi *huawei_wmi;
@@ -1377,11 +1380,19 @@ static int huawei_wmi_kbd_led_set(struct led_classdev *led_cdev,
 	static const u8 modes[] = {
 		KBDLIGHT_MODE_OFF, KBDLIGHT_MODE_LOW, KBDLIGHT_MODE_HIGH,
 	};
+	int err;
 
 	if (brightness >= ARRAY_SIZE(modes))
 		return -EINVAL;
 
-	return huawei_wmi_kbd_mode_set(modes[brightness]);
+	mutex_lock(&huawei_wmi->kbd_lock);
+	if (huawei_wmi->kbd_suspended)
+		err = 0;
+	else
+		err = huawei_wmi_kbd_mode_set(modes[brightness]);
+	mutex_unlock(&huawei_wmi->kbd_lock);
+
+	return err;
 }
 
 static ssize_t stop_timeout_show(struct device *dev,
@@ -2170,6 +2181,7 @@ static int huawei_wmi_probe(struct platform_device *pdev)
 
 	if (wmi_has_guid(HWMI_METHOD_GUID)) {
 		mutex_init(&huawei_wmi->wmi_lock);
+		mutex_init(&huawei_wmi->kbd_lock);
 
 		huawei_wmi->hwmon = hwmon_device_register_with_groups(&pdev->dev, "huawei_wmi", NULL, NULL);
 		if (IS_ERR(huawei_wmi->hwmon)) {
@@ -2255,15 +2267,17 @@ static int huawei_wmi_suspend(struct device *dev)
 	if (!huawei->kbd_available)
 		return 0;
 
-	huawei->kbd_cdev.flags |= LED_SUSPENDED;
-	flush_work(&huawei->kbd_cdev.set_brightness_work);
-
+	mutex_lock(&huawei->kbd_lock);
 	err = huawei_wmi_kbd_mode_get(&huawei->kbd_saved_mode);
-	if (!err)
+	if (!err) {
+		huawei->kbd_suspended = true;
 		err = huawei_wmi_kbd_mode_set(KBDLIGHT_MODE_OFF);
-	if (err)
-		huawei->kbd_cdev.flags &= ~LED_SUSPENDED;
+		if (err)
+			huawei->kbd_suspended = false;
+	}
+	mutex_unlock(&huawei->kbd_lock);
 
+	flush_work(&huawei->kbd_cdev.set_brightness_work);
 	return err;
 }
 
@@ -2275,9 +2289,12 @@ static int huawei_wmi_resume(struct device *dev)
 	if (!huawei->kbd_available)
 		return 0;
 
+	mutex_lock(&huawei->kbd_lock);
 	err = huawei_wmi_kbd_mode_set(huawei->kbd_saved_mode);
-	huawei->kbd_cdev.flags &= ~LED_SUSPENDED;
+	huawei->kbd_suspended = false;
+	mutex_unlock(&huawei->kbd_lock);
 
+	flush_work(&huawei->kbd_cdev.set_brightness_work);
 	return err;
 }
 
